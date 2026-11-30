@@ -82,10 +82,10 @@ final class MacTestApp: NSObject, NSApplicationDelegate, HostUI {
     if window.contentView !== page { window.contentView = page }
   }
 
-  func show(signIn: WKWebView, title: String, cancel: @escaping () -> Void) {
+  func show(signIn: WKWebView, title: String, code: String?, cancel: @escaping () -> Void) {
     let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 720), styleMask: [.titled, .closable, .resizable],
                      backing: .buffered, defer: false)
-    w.title = title
+    w.title = code.map { "\(title) — code \($0)" } ?? title
     w.contentView = signIn
     w.isReleasedWhenClosed = false
     w.center()

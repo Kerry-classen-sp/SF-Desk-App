@@ -4243,24 +4243,36 @@ async function loadSources() {
 // The Mac and iPad apps show Microsoft's sign-in page in a sheet on their window; this closes it.
 const signInDone = () => window.webkit?.messageHandlers?.sfdesk?.postMessage('signInDone');
 
-// Microsoft 365 sign-in with a device code: show the code and Microsoft's page, then wait for it to finish.
+// Microsoft 365 sign-in with a device code: show the code in a dialog and open Microsoft's page, then wait for it to
+// finish. The Mac and iPad apps also show the code (with Copy) on their sign-in sheet, which covers this dialog.
 // keepSource: stay on the calendar shown (signing in to mark meetings in Outlook), rather than switching to Microsoft 365's.
 async function graphSignIn({ keepSource = false } = {}) {
   const sub = document.getElementById('calSub');
   let info;
   try { info = await api('/graph/signin', { method: 'POST' }); } catch (e) { toast(e.message, 'err'); return; }
   const ticket = cal.graphTicket = {};
-  const status = el('span', {}, ' Waiting for you to finish signing in…');
-  // otc: the Mac and iPad apps enter the code on Microsoft's page themselves.
+  // otc: the Mac and iPad apps enter the code on Microsoft's page themselves, and show it on their sheet.
   const page = `${info.verificationUri}?otc=${encodeURIComponent(info.userCode)}`;
-  sub.replaceChildren(el('div', { class: 'graph-signin', style: 'padding:10px 12px;border:1px solid var(--line, #ccc);border-radius:8px;margin:6px 0;line-height:1.6' },
-    'To use your Microsoft 365 calendar, open ', el('a', { href: page, target: '_blank', rel: 'noopener' }, info.verificationUri),
-    ' and enter the code ', el('b', { style: 'font-size:1.15em;letter-spacing:.08em;user-select:all' }, info.userCode), ' ',
-    el('button', { onclick: () => navigator.clipboard?.writeText(info.userCode).then(() => toast('Code copied')) }, 'Copy code'), ' ',
-    el('button', { onclick: () => { cal.graphTicket = null; signInDone(); loadCalendar(); } }, 'Cancel'),
-    el('br'), cal.sources?.graph?.canMark
+  const copy = () => navigator.clipboard?.writeText(info.userCode).then(() => toast('Code copied'), () => {});
+  const cancel = () => { if (cal.graphTicket === ticket) { cal.graphTicket = null; signInDone(); loadCalendar(); } };
+  const dlg = el('dialog', { class: 'popup', 'aria-label': 'Sign in to Microsoft 365', style: 'width:min(460px, calc(100vw - 48px));text-align:center;line-height:1.6' });
+  dlg.addEventListener('close', () => { dlg.remove(); cancel(); });
+  const done = () => { if (dlg.open) dlg.close(); };
+  const status = el('div', { class: 'sub' }, 'Waiting for you to finish signing in…');
+  dlg.append(
+    el('h2', { style: 'margin-top:0' }, 'Sign in to Microsoft 365'),
+    el('div', {}, 'Enter this code on Microsoft\'s sign-in page:'),
+    el('div', { style: 'font-size:1.8em;font-weight:600;letter-spacing:.12em;user-select:all;margin:8px 0' }, info.userCode),
+    el('div', { style: 'display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:8px 0 12px' },
+      el('button', { class: 'primary', onclick: copy }, 'Copy code'),
+      el('button', { onclick: () => window.open(page, '_blank', 'noopener') }, 'Open sign-in page'),
+      el('button', { onclick: () => dlg.close() }, 'Cancel')),
+    el('div', {}, cal.sources?.graph?.canMark
       ? `Sign in with your work account and accept reading and updating your calendar (SF Desk only adds the "${dsMeta?.label || 'Deal Support'}" category).`
-      : 'Sign in with your work account and accept reading your calendar.', status));
+      : 'Sign in with your work account and accept reading your calendar.'),
+    status);
+  document.body.append(dlg);
+  dlg.showModal();
   navigator.clipboard?.writeText(info.userCode).catch(() => {});
   window.open(page, '_blank', 'noopener');
   while (cal.graphTicket === ticket) {
@@ -4269,6 +4281,7 @@ async function graphSignIn({ keepSource = false } = {}) {
     const st = await api('/graph/status').catch(() => ({}));
     if (st.signedIn) {
       cal.graphTicket = null;
+      done();
       signInDone();
       toast(`Signed in to Microsoft 365${st.account ? ` as ${st.account}` : ''}`);
       if (!keepSource) {
@@ -4280,8 +4293,8 @@ async function graphSignIn({ keepSource = false } = {}) {
     }
     if (!st.pending && st.error) {
       cal.graphTicket = null;
+      done();
       signInDone();
-      status.textContent = '';
       sub.replaceChildren(el('span', { style: 'color:var(--err, #b00020)' }, `Microsoft 365 sign-in didn't work: ${st.error}`));
       return;
     }

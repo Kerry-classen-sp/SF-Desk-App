@@ -88,8 +88,8 @@ final class MainViewController: UIViewController, HostUI {
     }
   }
 
-  func show(signIn web: WKWebView, title: String, cancel: @escaping () -> Void) {
-    let vc = SignInViewController(web: web, title: title, cancel: { [weak self] in
+  func show(signIn web: WKWebView, title: String, code: String?, cancel: @escaping () -> Void) {
+    let vc = SignInViewController(web: web, title: title, code: code, cancel: { [weak self] in
       self?.signInSheet = nil
       cancel()
     })
@@ -140,10 +140,12 @@ final class MainViewController: UIViewController, HostUI {
 private final class SignInViewController: UIViewController, UIAdaptivePresentationControllerDelegate {
   private let web: WKWebView
   private let cancel: () -> Void
+  private let code: String?
 
-  init(web: WKWebView, title: String, cancel: @escaping () -> Void) {
+  init(web: WKWebView, title: String, code: String?, cancel: @escaping () -> Void) {
     self.web = web
     self.cancel = cancel
+    self.code = code
     super.init(nibName: nil, bundle: nil)
     self.title = title
   }
@@ -157,6 +159,13 @@ private final class SignInViewController: UIViewController, UIAdaptivePresentati
       self?.dismiss(animated: true)
       self?.cancel()
     })
+    if let code {
+      navigationItem.prompt = "Code: \(code)"
+      navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Copy code", primaryAction: UIAction { [weak self] _ in
+        UIPasteboard.general.string = code
+        self?.navigationItem.rightBarButtonItem?.title = "Copied"
+      })
+    }
   }
 
   func presentationControllerDidDismiss(_ controller: UIPresentationController) { cancel() }

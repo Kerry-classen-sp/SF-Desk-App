@@ -5,7 +5,8 @@ import WebKit
 // What the app's window does for the host: iOS (App/iOSApp.swift) or the Mac test build (App/MacTestApp.swift).
 protocol HostUI: AnyObject {
   func show(page: WKWebView)
-  func show(signIn: WKWebView, title: String, cancel: @escaping () -> Void)
+  // code: Microsoft's device code, shown with Copy on the sheet, which covers the page's dialog showing it.
+  func show(signIn: WKWebView, title: String, code: String?, cancel: @escaping () -> Void)
   func confirm(_ message: String, done: @escaping (Bool) -> Void)
   func alert(_ message: String, done: @escaping () -> Void)
   func prompt(_ message: String, defaultText: String?, done: @escaping (String?) -> Void)
@@ -122,7 +123,7 @@ final class AppController: NSObject, WKURLSchemeHandler, WKNavigationDelegate, W
       case .failure(let err): self.ui?.alert(err.localizedDescription) {}
       }
     }
-    ui?.show(signIn: view, title: "Sign in to Salesforce") { [weak self] in
+    ui?.show(signIn: view, title: "Sign in to Salesforce", code: nil) { [weak self] in
       self?.auth.cancelSignIn()
     }
   }
@@ -145,7 +146,7 @@ final class AppController: NSObject, WKURLSchemeHandler, WKNavigationDelegate, W
     view.navigationDelegate = code
     microsoftCode = code
     view.load(URLRequest(url: url))
-    ui?.show(signIn: view, title: "Sign in to Microsoft 365") { [weak self] in self?.microsoftCode = nil }
+    ui?.show(signIn: view, title: "Sign in to Microsoft 365", code: code.code.isEmpty ? nil : code.code) { [weak self] in self?.microsoftCode = nil }
   }
 
   // The page says "signInDone" when the Microsoft 365 sign-in has finished, failed or been cancelled.

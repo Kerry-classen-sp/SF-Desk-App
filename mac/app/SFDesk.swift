@@ -559,6 +559,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     let content = NSView(frame: NSRect(origin: .zero, size: size))
     content.addSubview(view)
     content.addSubview(close)
+    // The code, with Copy, in the sheet's own bar, as the sheet covers the page's dialog showing it.
+    if let code, !code.isEmpty {
+      let copy = NSButton(title: "Copy code", target: self, action: #selector(copySignInCode(_:)))
+      copy.sizeToFit()
+      copy.frame.origin = NSPoint(x: close.frame.minX - copy.frame.width - 8, y: (bar - copy.frame.height) / 2)
+      copy.autoresizingMask = [.minXMargin, .maxYMargin]
+      let label = NSTextField(labelWithString: "Code: \(code)")
+      label.font = .monospacedSystemFont(ofSize: 16, weight: .semibold)
+      label.isSelectable = true
+      label.sizeToFit()
+      label.frame.origin = NSPoint(x: 14, y: (bar - label.frame.height) / 2)
+      label.autoresizingMask = [.maxXMargin, .maxYMargin]
+      content.addSubview(label)
+      content.addSubview(copy)
+    }
     let sheet = NSWindow(contentRect: content.frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
     sheet.contentView = content
     sheet.isReleasedWhenClosed = false
@@ -566,6 +581,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     view.load(URLRequest(url: url))
     showWindow(nil)
     window.beginSheet(sheet)
+  }
+
+  @objc func copySignInCode(_ sender: Any?) {
+    guard let code = signInCode?.code else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(code, forType: .string)
+    (sender as? NSButton)?.title = "Copied"
   }
 
   @objc func closeSignIn(_ sender: Any?) {
