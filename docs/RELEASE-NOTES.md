@@ -4,6 +4,14 @@
 
 - **Drag a meeting to another time:** on Calendar, drag a timed event with the mouse or a pen to another time or day. It snaps to 15 minutes and keeps its length; Escape puts it back. A long press still opens the menu. A meeting you organized, or a Salesforce event, moves after you confirm, and Microsoft sends the attendees an update. For a meeting someone else organized, the new time is proposed to them and your answer becomes Tentative, as in Outlook; the meeting stays where it is unless they accept. A recurring meeting moves that occurrence only. If the day changes, its Deal Support keeps its own date.
 
+### Build 3
+
+- **Microsoft 365 sign-in code:** signing in shows the code in a dialog, with Copy code, Open sign-in page and
+  Cancel. The Mac and iPad apps also show the code with a Copy button on their sign-in sheet, which covers the
+  page.
+- **App Store screenshots:** `scripts/app-store-screenshots.mjs` takes the iPad and Mac screenshots, with
+  company and people names blurred.
+
 ### Build 2
 
 - **Mac app on TestFlight:** the native Mac app can be built for the App Store, sandboxed, and uploaded to
