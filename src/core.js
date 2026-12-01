@@ -2752,10 +2752,10 @@ api.get('/calendar', wrap(async (req, res) => {
     addMeetingKeys(events);
 
     const marks = store.eventMarks(orgOf(req), events.flatMap((e) => [e.id, ...e.copies]));
-    if (source !== 'salesforce') syncDsLinks(req, events, marks);
-    const linkedIds = [...new Set(Object.values(marks).map((m) => m.dsId).filter(Boolean))];
+    const linkedIds = [...new Set([...Object.values(marks).map((m) => m.dsId), ...events.flatMap((e) => (e.dsLinks || []).map((l) => l.id))].filter(Boolean))];
     const [linked, mine] = await Promise.all([dealSupportsById(req, ds, linkedIds), myDealSupportsBetween(req, ds, cm, range.d0, range.d1)]);
     const linkedById = new Map(linked.map((r) => [r.Id, r]));
+    if (source !== 'salesforce') syncDsLinks(req, events, marks, linkedById);
 
     // Covered: a Deal Support created from the event (or a copy of it), or one of mine on the same date
     // with the event's opportunity, the event's account, or the event's title as its name. Microsoft 365 events
@@ -2794,13 +2794,14 @@ api.get('/calendar', wrap(async (req, res) => {
 
 // The Deal Supports created from a meeting on another device, from the meeting in Outlook (dsLinks, which
 // markOutlook keeps there; a day of a meeting over several days takes the ones for its date). An event linked here
-// already keeps its link. Updates `marks` to match.
-function syncDsLinks(req, events, marks) {
+// to a Deal Support that still exists (in linkedById) keeps its link; one linked to a deleted one takes Outlook's.
+// Updates `marks` to match.
+function syncDsLinks(req, events, marks, linkedById) {
   const org = orgOf(req);
   for (const e of events) {
-    const links = (e.dsLinks || []).filter((l) => !e.part || l.date === e.date);
+    const links = (e.dsLinks || []).filter((l) => (!e.part || l.date === e.date) && linkedById.has(l.id));
     const ids = [e.id, ...e.copies];
-    if (!links.length || ids.some((x) => marks[x]?.dsId)) continue;
+    if (!links.length || ids.some((x) => linkedById.has(marks[x]?.dsId))) continue;
     const dsId = links[0].id;
     for (const x of [e.id, ...e.copies.filter((c) => c.startsWith('mt_'))]) {
       store.linkEvent(org, x, dsId);
