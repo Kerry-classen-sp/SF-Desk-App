@@ -60,6 +60,16 @@ export function createStore(db) {
       PRIMARY KEY (org_id, event_id)
     );
 
+    -- Whether each Microsoft 365 meeting had the "No DS Required" category in Outlook when this device last saw
+    -- (or set) it. Outlook is shared by every device, so a change there since then was made elsewhere and is copied
+    -- into event_marks; a difference with no change there is this device's own mark, still to be sent.
+    CREATE TABLE IF NOT EXISTS outlook_tags (
+      org_id     TEXT NOT NULL,
+      meeting_id TEXT NOT NULL,
+      no_ds      INTEGER NOT NULL,
+      PRIMARY KEY (org_id, meeting_id)
+    );
+
     -- Per-org settings learned from Salesforce, e.g. kind 'meta' (picklists, editable fields)
     -- and 'leadSe' (which field is the Lead SE field), so the app can start up offline.
     CREATE TABLE IF NOT EXISTS org_settings (
@@ -273,6 +283,24 @@ export function createStore(db) {
         INSERT INTO event_marks (org_id, event_id, ds_id, skipped, updated_at) VALUES (?, ?, NULL, ?, ?)
         ON CONFLICT (org_id, event_id) DO UPDATE SET skipped = excluded.skipped, updated_at = excluded.updated_at
       `).run(orgId, eventId, skipped ? 1 : 0, now());
+    },
+
+    // The "No DS Required" state last seen in Outlook for these meetings: { [meetingId]: true | false }.
+    outlookTags(orgId, meetingIds) {
+      const get = db.prepare('SELECT no_ds FROM outlook_tags WHERE org_id = ? AND meeting_id = ?');
+      const out = {};
+      for (const id of meetingIds) {
+        const r = get.get(orgId, id);
+        if (r) out[id] = !!r.no_ds;
+      }
+      return out;
+    },
+
+    saveOutlookTag(orgId, meetingId, noDs) {
+      db.prepare(`
+        INSERT INTO outlook_tags (org_id, meeting_id, no_ds) VALUES (?, ?, ?)
+        ON CONFLICT (org_id, meeting_id) DO UPDATE SET no_ds = excluded.no_ds
+      `).run(orgId, meetingId, noDs ? 1 : 0);
     },
 
     saveSetting(orgId, kind, value) {

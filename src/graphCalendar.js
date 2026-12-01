@@ -1,6 +1,6 @@
 // Reads your Microsoft 365 calendars through Microsoft Graph, the calendar SF Desk uses besides Salesforce's.
-// Sign-in uses the device code flow with a public client (SailPoint's SF Desk app registration, or Microsoft's own
-// "Microsoft Graph Command Line Tools" when none is set): SF Desk gets a code, Microsoft's page takes it (the Mac
+// Sign-in uses the device code flow with SailPoint's SF Desk app registration in SailPoint's tenant, the one service
+// principal for every version (Mac, Windows, iPad): SF Desk gets a code, Microsoft's page takes it (the Mac
 // and iPad apps enter it themselves), and the host keeps the refresh token (the data folder's graph-token.json on
 // the desktop, the Keychain on the iPad). Your organization may require an admin to approve the client for
 // Calendars.ReadWrite; Microsoft's error then says so and the page shows it.
@@ -14,9 +14,21 @@
 import { sha1Hex } from './sha1.js';
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
-const DEFAULT_CLIENT_ID = '14d82eec-204b-4c2f-b7e8-296a70dab67e';
+// SailPoint's SF Desk app registration (its service principal holds the approved permissions) and tenant. Fixed, not
+// a setting, so no install can sign in with another client.
+const SF_DESK_CLIENT_ID = '7fa312ab-5012-408c-9ab8-f6ca82489fbb';
+const SF_DESK_TENANT = '9c848b2a-49ba-4c39-9749-118d06717a84';
 const READ_SCOPE = 'offline_access User.Read Calendars.Read';
 const WRITE_SCOPE = 'offline_access User.Read Calendars.ReadWrite';
+// The Deal Supports created from a meeting, kept on the meeting in Outlook (a hidden property only SF Desk reads) so
+// every device links them: "date=dealSupportId" pairs joined by ";" (the date says which day of a meeting over
+// several days), or "none".
+const DS_PROP = 'String {6b0a3f4e-2c1d-4e8a-9f5b-5d1e7c3a9b21} Name SFDeskDealSupports';
+const DS_EXPAND = `singleValueExtendedProperties($filter=id eq '${DS_PROP}')`;
+const dsLinksOf = (e) => String(e.singleValueExtendedProperties?.find((p) => p.id?.toLowerCase() === DS_PROP.toLowerCase())?.value || '')
+  .split(';').map((s) => s.split('=')).filter(([d, id]) => /^\d{4}-\d{2}-\d{2}$/.test(d) && /^[A-Za-z0-9]{15,18}$/.test(id || ''))
+  .map(([date, id]) => ({ date, id }));
+const dsLinksValue = (links) => [...new Set(links.map((l) => `${l.date}=${l.id}`))].sort().join(';') || 'none';
 const canWrite = (scope) => /(^|\s|\/)Calendars\.ReadWrite(\s|$)/i.test(String(scope || ''));
 // URLSearchParams, which JavaScriptCore doesn't have.
 const formBody = (params) => Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
@@ -25,16 +37,16 @@ class CalendarError extends Error {
   constructor(message, status = 502) { super(message); this.status = status; }
 }
 
-// opts: { clientId, tenant, markEnabled (Calendars.ReadWrite, for tagging meetings; off until the tenant approves it,
+// opts: { markEnabled (Calendars.ReadWrite, for tagging meetings; off until the tenant approves it,
 // as asking for it would block plain reading until then), fetch, sleep(ms) -> Promise, load() -> saved sign-in or
 // null, save(saved or null) }.
 export function graphCalendar(opts) {
   const { fetch, sleep } = opts;
-  const CLIENT_ID = opts.clientId || DEFAULT_CLIENT_ID;
-  const LOGIN = `https://login.microsoftonline.com/${opts.tenant || 'organizations'}/oauth2/v2.0`;
+  const CLIENT_ID = SF_DESK_CLIENT_ID;
+  const LOGIN = `https://login.microsoftonline.com/${SF_DESK_TENANT}/oauth2/v2.0`;
   const MARK_ENABLED = !!opts.markEnabled;
   const SCOPE = MARK_ENABLED ? WRITE_SCOPE : READ_SCOPE;
-  const appName = opts.clientId ? 'SF Desk' : 'Microsoft Graph Command Line Tools';
+  const appName = 'SF Desk';
 
   // Microsoft's errors, in words. AADSTS65001/90094/90099 and friends mean the tenant wants an admin to
   // approve the client first.
@@ -155,12 +167,12 @@ export function graphCalendar(opts) {
   // Events between two instants in the given calendars, each with a stable id for its occurrence.
   async function events(fromIso, toIso, ids) {
     const me = String(saved?.account || '').toLowerCase();
-    const select = 'id,iCalUId,subject,start,end,isAllDay,location,body,organizer,attendees,isCancelled,showAs,isOrganizer,type,responseStatus,onlineMeeting';
+    const select = 'id,iCalUId,subject,start,end,isAllDay,location,body,organizer,attendees,isCancelled,showAs,isOrganizer,type,responseStatus,onlineMeeting,categories';
     const out = [];
     for (const id of ids) {
       const calId = id.replace(/^graph:/, '');
       let url = `/me/calendars/${encodeURIComponent(calId)}/calendarView?` +
-        formBody({ startDateTime: fromIso, endDateTime: toIso, $select: select, $top: '200', $orderby: 'start/dateTime' });
+        formBody({ startDateTime: fromIso, endDateTime: toIso, $select: select, $expand: DS_EXPAND, $top: '200', $orderby: 'start/dateTime' });
       const title = names.get(id) || 'Microsoft 365';
       while (url) {
         // Times in UTC, body as plain text (the description prefill strips invites from text).
@@ -172,13 +184,15 @@ export function graphCalendar(opts) {
           out.push({
             uid: e.iCalUId || e.id, title: e.subject || '', start: start.toISOString(), end: end.toISOString(),
             date: localDay(start), allDay: !!e.isAllDay, location: e.location?.displayName || '',
+            // An all-day event's last day, its (exclusive) end date less a day, for events over several days.
+            lastDate: e.isAllDay ? new Date(Date.parse(e.end.dateTime.slice(0, 10) + 'T00:00:00Z') - 86_400_000).toISOString().slice(0, 10) : null,
             notes: String(e.body?.content || '').slice(0, 20000), calendar: title, calendarId: id,
             organizer: e.organizer?.emailAddress?.name || '', joinUrl: e.onlineMeeting?.joinUrl || '',
             attendees: (e.attendees || []).filter((a) => a.type !== 'resource').map((a) => ({
               name: a.emailAddress?.name || '', email: a.emailAddress?.address || '',
               me: !!me && String(a.emailAddress?.address || '').toLowerCase() === me,
             })),
-            canceled: !!e.isCancelled, free: e.showAs === 'free',
+            canceled: !!e.isCancelled, free: e.showAs === 'free', showAs: e.showAs || '', categories: e.categories || [], dsLinks: dsLinksOf(e),
             graphId: e.id, isOrganizer: e.isOrganizer !== false, recurring: e.type === 'occurrence' || e.type === 'exception',
             declined: e.isOrganizer === false && e.responseStatus?.response === 'declined',
           });
@@ -343,12 +357,12 @@ export function graphCalendar(opts) {
     const simple = (s) => String(s || '').replace(/^\s*\[backstory\b[^\]]*\]\s*/i, '').toLowerCase().replace(/[^a-z0-9&]+/g, ' ').trim();
     const mine = [];
     let url = '/me/calendarView?' + formBody({ startDateTime: fromIso, endDateTime: toIso,
-      $select: 'id,subject,start,isAllDay,categories,isCancelled,type,seriesMasterId', $top: '200' });
+      $select: 'id,subject,start,isAllDay,categories,isCancelled,type,seriesMasterId', $expand: DS_EXPAND, $top: '200' });
     while (url) {
       const page = await graph(url, { Prefer: 'outlook.timezone="UTC"' });
       for (const e of page.value || []) {
         if (e.isCancelled) continue;
-        mine.push({ id: e.id, subject: e.subject || '', allDay: !!e.isAllDay, categories: e.categories || [],
+        mine.push({ id: e.id, subject: e.subject || '', allDay: !!e.isAllDay, categories: e.categories || [], links: dsLinksValue(dsLinksOf(e)),
           day: e.start.dateTime.slice(0, 10), at: e.isAllDay ? null : Date.parse(e.start.dateTime + 'Z'),
           series: e.seriesMasterId || null, inherits: e.type === 'occurrence' });
       }
@@ -389,10 +403,17 @@ export function graphCalendar(opts) {
       const drop = new Set((w.tag === 'unlinked' ? [tags.ds] : Object.entries(tags).filter(([k]) => k !== w.tag).map(([, t]) => t)).map((t) => lower(t.name)));
       const kept = hit.categories.filter((c) => !drop.has(lower(c)));
       const next = want && !kept.some((c) => lower(c) === lower(want)) ? [...kept, want] : kept;
-      if (next.length === hit.categories.length && next.every((c, i) => c === hit.categories[i])) { if (want) out.already++; continue; }
+      const sameCategories = next.length === hit.categories.length && next.every((c, i) => c === hit.categories[i]);
+      // w.links: the Deal Supports created from it ([{ date, id }]), kept on the meeting for the other devices.
+      const links = Array.isArray(w.links) ? dsLinksValue(w.tag === 'ds' ? w.links : []) : hit.links;
+      if (sameCategories && links === hit.links) { if (want) out.already++; continue; }
+      const body = {};
+      if (!sameCategories) body.categories = next;
+      if (links !== hit.links) body.singleValueExtendedProperties = [{ id: DS_PROP, value: links }];
       try {
-        if (want) await ensureCategory(want, tags[w.tag].color);
-        await graph(`/me/events/${encodeURIComponent(hit.id)}`, {}, { method: 'PATCH', body: { categories: next } });
+        if (want && !sameCategories) await ensureCategory(want, tags[w.tag].color);
+        await graph(`/me/events/${encodeURIComponent(hit.id)}`, {}, { method: 'PATCH', body });
+        if (sameCategories) continue;
         if (want) out.marked++; else out.cleared = (out.cleared || 0) + 1;
       } catch (err) {
         out.failed++;

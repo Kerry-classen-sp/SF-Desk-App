@@ -168,9 +168,9 @@ SF Desk now signs in to Microsoft 365 with SailPoint's own SF Desk app registrat
 why. Before it, SF Desk signed in through two clients that already exist and are shared with other tools: Microsoft's
 "Microsoft Graph Command Line Tools" for Microsoft 365, and (still today) the Salesforce CLI's `PlatformCLI` for Salesforce
 on iOS (and on the desktop through the CLI login). This works without setup, but IT can't tell SF Desk apart
-from those tools, or control it separately. Registering an SF Desk app with each service fixes that. SF Desk
-already supports both: set `SF_DESK_GRAPH_CLIENT_ID` and `SF_DESK_GRAPH_TENANT` for Microsoft Graph, and
-`SF_CLIENT_ID` for Salesforce on the desktop. The iOS app needs a small change to use its own Salesforce app
+from those tools, or control it separately. Registering an SF Desk app with each service fixes that. Every
+version (Mac, Windows, iPad) now uses the one SF Desk registration for Microsoft Graph, built in rather than a
+setting; for Salesforce on the desktop, set `SF_CLIENT_ID`. The iOS app needs a small change to use its own Salesforce app
 (see below).
 
 | | Shared clients (today) | Dedicated SF Desk apps |

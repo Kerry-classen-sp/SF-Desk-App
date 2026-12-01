@@ -44,12 +44,11 @@ const b64url = (buf) => buf.toString('base64url');
 const store = openDb(DB_FILE);
 const isMac = process.platform === 'darwin';
 const isWindows = process.platform === 'win32';
-// The Microsoft 365 calendar through Microsoft Graph, its sign-in kept in the data folder, and with
-// SF_DESK_OUTLOOK_MARK=1 meetings tagged in Outlook.
+// The Microsoft 365 calendar through Microsoft Graph, its sign-in kept in the data folder, and meetings tagged in
+// Outlook (Calendars.ReadWrite) unless SF_DESK_OUTLOOK_MARK=0.
 const GRAPH_TOKEN = path.join(path.dirname(DB_FILE), 'graph-token.json');
 const graphCal = graphCalendar({
-  clientId: process.env.SF_DESK_GRAPH_CLIENT_ID, tenant: process.env.SF_DESK_GRAPH_TENANT,
-  markEnabled: /^(1|true|yes)$/i.test(process.env.SF_DESK_OUTLOOK_MARK || ''),
+  markEnabled: !/^(0|false|no|off)$/i.test(process.env.SF_DESK_OUTLOOK_MARK || ''),
   fetch: (...a) => fetch(...a), sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   load: () => (fs.existsSync(GRAPH_TOKEN) ? JSON.parse(fs.readFileSync(GRAPH_TOKEN, 'utf8')) : null),
   save: (saved) => {

@@ -358,6 +358,7 @@ darkQuery.addEventListener('change', applyTheme);
   .allday { padding: 3px; border-bottom: 1px solid var(--line); min-height: 26px; display: grid; gap: 3px; align-content: start; }
   .gutter-label { font-size: 11px; color: var(--muted); padding: 4px 6px; text-align: right; }
   .hours-col { position: relative; }
+  .hours-col.away, .allday.away { background: repeating-linear-gradient(135deg, rgba(128, 128, 128, .13) 0 8px, rgba(128, 128, 128, .07) 8px 16px); }
   .hours-col.can-add { cursor: cell; }
   .hours-col.can-add .ev { cursor: pointer; }
   .hours-col .hl { position: absolute; left: 0; right: 0; border-top: 1px solid #f0f1f4; }
@@ -4244,28 +4245,44 @@ async function loadSources() {
 const signInDone = () => window.webkit?.messageHandlers?.sfdesk?.postMessage('signInDone');
 
 // Microsoft 365 sign-in with a device code: show the code in a dialog and open Microsoft's page, then wait for it to
-// finish. The Mac and iPad apps also show the code (with Copy) on their sign-in sheet, which covers this dialog.
+// finish. The Mac and iPad apps open the page in a sheet right away and show the code (with Copy) on it, as the sheet
+// covers this dialog. Elsewhere (Windows' Edge app window, a browser) the dialog comes first and its button copies the
+// code and opens one sign-in window beside SF Desk, reused if clicked again, so the code stays in sight.
 // keepSource: stay on the calendar shown (signing in to mark meetings in Outlook), rather than switching to Microsoft 365's.
 async function graphSignIn({ keepSource = false } = {}) {
   const sub = document.getElementById('calSub');
   let info;
   try { info = await api('/graph/signin', { method: 'POST' }); } catch (e) { toast(e.message, 'err'); return; }
   const ticket = cal.graphTicket = {};
+  const nativeSheet = !!window.webkit?.messageHandlers?.sfdesk;
   // otc: the Mac and iPad apps enter the code on Microsoft's page themselves, and show it on their sheet.
   const page = `${info.verificationUri}?otc=${encodeURIComponent(info.userCode)}`;
   const copy = () => navigator.clipboard?.writeText(info.userCode).then(() => toast('Code copied'), () => {});
-  const cancel = () => { if (cal.graphTicket === ticket) { cal.graphTicket = null; signInDone(); loadCalendar(); } };
+  let win = null;
+  const openPage = () => {
+    if (nativeSheet) return window.open(page, '_blank', 'noopener');
+    copy();
+    if (win && !win.closed) return win.focus();
+    const w = 520, h = Math.min(720, screen.availHeight);
+    const right = window.screenX + window.outerWidth + 8;
+    const left = right + w <= screen.availWidth ? right : Math.max(0, window.screenX - w - 8);
+    win = window.open(page, 'sfdesk-microsoft-signin', `popup,width=${w},height=${h},left=${left},top=${Math.max(0, window.screenY)}`);
+    if (win) win.opener = null;
+  };
+  const closePage = () => { try { if (win && !win.closed) win.close(); } catch {} };
+  const cancel = () => { closePage(); if (cal.graphTicket === ticket) { cal.graphTicket = null; signInDone(); loadCalendar(); } };
   const dlg = el('dialog', { class: 'popup', 'aria-label': 'Sign in to Microsoft 365', style: 'width:min(460px, calc(100vw - 48px));text-align:center;line-height:1.6' });
   dlg.addEventListener('close', () => { dlg.remove(); cancel(); });
-  const done = () => { if (dlg.open) dlg.close(); };
+  const done = () => { closePage(); if (dlg.open) dlg.close(); };
   const status = el('div', { class: 'sub' }, 'Waiting for you to finish signing in…');
   dlg.append(
     el('h2', { style: 'margin-top:0' }, 'Sign in to Microsoft 365'),
     el('div', {}, 'Enter this code on Microsoft\'s sign-in page:'),
     el('div', { style: 'font-size:1.8em;font-weight:600;letter-spacing:.12em;user-select:all;margin:8px 0' }, info.userCode),
     el('div', { style: 'display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:8px 0 12px' },
-      el('button', { class: 'primary', onclick: copy }, 'Copy code'),
-      el('button', { onclick: () => window.open(page, '_blank', 'noopener') }, 'Open sign-in page'),
+      nativeSheet ? el('button', { class: 'primary', onclick: copy }, 'Copy code')
+        : el('button', { class: 'primary', onclick: openPage }, 'Copy code and open sign-in page'),
+      nativeSheet ? el('button', { onclick: openPage }, 'Open sign-in page') : el('button', { onclick: copy }, 'Copy code'),
       el('button', { onclick: () => dlg.close() }, 'Cancel')),
     el('div', {}, cal.sources?.graph?.canMark
       ? `Sign in with your work account and accept reading and updating your calendar (SF Desk only adds the "${dsMeta?.label || 'Deal Support'}" category).`
@@ -4274,7 +4291,7 @@ async function graphSignIn({ keepSource = false } = {}) {
   document.body.append(dlg);
   dlg.showModal();
   navigator.clipboard?.writeText(info.userCode).catch(() => {});
-  window.open(page, '_blank', 'noopener');
+  if (nativeSheet) openPage();
   while (cal.graphTicket === ticket) {
     await new Promise((r) => setTimeout(r, 3000));
     if (cal.graphTicket !== ticket) return;
@@ -4308,6 +4325,7 @@ async function graphSignIn({ keepSource = false } = {}) {
 // with permission to update the calendar; the button signs in first. A meeting is sent again automatically only
 // when its tag changes.
 const outlookSent = new Map();
+const outlookLinksSent = new Map();
 async function markOutlook(auto) {
   const g = cal.sources?.graph;
   if (!g?.canMark || !cal.data || !dsMeta) return;
@@ -4325,17 +4343,28 @@ async function markOutlook(auto) {
     const was = outlookSent.get(key(e));
     return was === 'ds' || was === 'none' || was === 'clear' ? 'clear' : 'unlinked';
   };
-  const events = cal.data.events.filter((e) => {
+  // An event over several days is one meeting in Outlook: marked with a Deal Support if any of its days has one,
+  // as needing none if all its days shown are.
+  // The Deal Supports created from it go along, so the other devices link them too.
+  const created = (e) => e.supports.filter((s) => s.how === 'created').map((s) => ({ date: e.date, id: s.Id }));
+  const meetings = new Map();
+  for (const e of cal.data.events) {
+    const id = e.baseId || e.id, m = meetings.get(id);
+    if (!m) meetings.set(id, { ...e, date: e.part ? e.part.first : e.date, links: created(e) });
+    else meetings.set(id, { ...m, supports: [...m.supports, ...e.supports], skipped: m.skipped && e.skipped, links: [...m.links, ...created(e)] });
+  }
+  const linksOf = (e) => e.links.map((l) => `${l.date}=${l.id}`).sort().join(';');
+  const events = [...meetings.values()].filter((e) => {
     const was = outlookSent.get(key(e)), now = tag(e);
-    return !auto || was !== now;
+    return !auto || was !== now || (now === 'ds' && outlookLinksSent.get(key(e)) !== linksOf(e));
   });
   if (!events.length) { if (!auto) toast(`No meetings with a ${dsMeta.label} or marked as needing none this week.`); return; }
   const week = cal.week;
   try {
     const r = await api('/graph/mark', { method: 'POST', body: {
       from: tzInstant(week).toISOString(), to: tzInstant(addDays(week, 7)).toISOString(), category: dsMeta.label,
-      events: events.map((e) => ({ start: e.start, allDay: e.allDay, date: e.date, subject: e.subject, tag: tag(e) })) } });
-    for (const e of events) outlookSent.set(key(e), tag(e));
+      events: events.map((e) => ({ start: e.start, allDay: e.allDay, date: e.date, subject: e.subject, tag: tag(e), links: e.links })) } });
+    for (const e of events) { outlookSent.set(key(e), tag(e)); outlookLinksSent.set(key(e), linksOf(e)); }
     const parts = [r.marked ? `Marked ${plural(r.marked, 'meeting')} in Outlook` : null,
       r.series ? `${dsMeta.label} taken off ${plural(r.series, 'recurring series', 'recurring series')}, kept on the occurrence it covers` : null,
       !auto && r.already ? `${plural(r.already, 'meeting')} already marked` : null,
@@ -4426,10 +4455,14 @@ function renderCalendar() {
   // Monday to Friday, plus the weekend days that have something on them; on phones, the one day picked.
   calNav();
   const byDay = CAL_NARROW.matches;
+  // Days of an event over several days (one event per day, see splitDays in core.js) don't bring in a weekend alone.
   const days = byDay ? [calDay()] : Array.from({ length: 7 }, (_, i) => addDays(cal.week, i))
-    .filter((d, i) => i < 5 || events.some((e) => e.date === d));
+    .filter((d, i) => i < 5 || events.some((e) => e.date === d && !e.part));
   const shown = byDay ? events.filter((e) => e.date === days[0]) : events;
-  const timed = shown.filter((e) => !e.allDay), allDay = shown.filter((e) => e.allDay);
+  const banner = (e) => e.allDay || !!e.part;
+  const timed = shown.filter((e) => !banner(e)), allDay = shown.filter(banner);
+  // Days I'm away or busy all day for, from an event over several days shown as Busy or Out of Office (not Free): shaded.
+  const awayDays = new Set(events.filter((e) => e.part && !e.declined && ['Busy', 'OutOfOffice'].includes(e.showAs)).map((e) => e.date));
   // Hours shown: 8:00 to 18:00, widened to fit the events shown.
   let h0 = 8, h1 = 18;
   for (const e of timed) {
@@ -4441,13 +4474,14 @@ function renderCalendar() {
   const evBox = (e) => {
     const st = evStatus(e);
     const n = el('button', { class: `ev ${st}${e.declined ? ' declined' : ''}${cal.sel === e.id ? ' sel' : ''}`,
-      title: `${e.title || e.subject} · ${e.declined ? 'Declined · ' : ''}${STATUS_TEXT[st]}`,
+      title: `${e.title || e.subject}${e.part ? ` · Day ${e.part.n} of ${e.part.of}` : ''} · ${e.declined ? 'Declined · ' : ''}${STATUS_TEXT[st]}`,
       onclick: () => { if (!pressedLong() && !draggedJust()) selectEvent(e.id); },
       oncontextmenu: (ev) => { if (openEventMenu(e, ev.clientX, ev.clientY)) ev.preventDefault(); } },
       el('div', { class: 's' }, e.title || e.subject),
-      e.allDay ? null : el('div', { class: 't' }, `${hhmm(evTime(e.start))} – ${hhmm(evTime(e.end))}`));
+      e.part ? el('div', { class: 't' }, `Day ${e.part.n} of ${e.part.of}`)
+        : e.allDay ? null : el('div', { class: 't' }, `${hhmm(evTime(e.start))} – ${hhmm(evTime(e.end))}`));
     onLongPress(n, (x, y) => openEventMenu(e, x, y));
-    if (!e.allDay && (e.graphId || e.sfEvent)) dragToMove(n, e);
+    if (!banner(e) && (e.graphId || e.sfEvent)) dragToMove(n, e);
     return n;
   };
   // Drag a timed event to another time or day shown (mouse or pen; a long press opens the menu on touch screens).
@@ -4495,7 +4529,7 @@ function renderCalendar() {
   });
   const canAdd = dsMeta.canCreate;
   const cols = days.map((d) => {
-    const col = el('div', { class: 'hours-col' + (canAdd ? ' can-add' : ''), style: `height:${height}px`, 'data-date': d,
+    const col = el('div', { class: 'hours-col' + (canAdd ? ' can-add' : '') + (awayDays.has(d) ? ' away' : ''), style: `height:${height}px`, 'data-date': d,
       title: canAdd ? `Click free time to add a meeting with a ${dsMeta.label}` : null });
     // Free time (not an event): a new meeting there, starting on the half hour clicked, for an hour.
     if (canAdd) col.addEventListener('click', (ev) => {
@@ -4549,7 +4583,7 @@ function renderCalendar() {
     el('div', { class: 'week-row' }, el('div', { class: 'day-head' }),
       days.map((d) => el('div', { class: 'day-head' + (d === today ? ' today' : '') }, dayName(d), el('b', {}, +d.slice(8, 10))))),
     allDay.length ? el('div', { class: 'week-row' }, el('div', { class: 'gutter-label' }, 'All day'),
-      days.map((d) => el('div', { class: 'allday' }, allDay.filter((e) => e.date === d).map(evBox)))) : null,
+      days.map((d) => el('div', { class: 'allday' + (awayDays.has(d) ? ' away' : '') }, allDay.filter((e) => e.date === d).map(evBox)))) : null,
     el('div', { class: 'week-row' }, gutter, cols),
   ), el('section', { id: 'calWeekDs' }));
   renderWeekDealSupports();
@@ -4827,6 +4861,7 @@ function openEventMenu(e, x, y) {
       await api(`/calendar/events/${e.id}/skip`, { method: 'POST', body: { skip: !e.skipped, copies: e.copies || [] } });
       e.skipped = !e.skipped;
       renderCalendar();
+      markOutlook(true);
     },
   });
   if (e.graphId || e.sfEvent) {
@@ -4875,7 +4910,7 @@ async function moveEvent(e, date, startMins) {
       const who = e.organizer || 'Someone else';
       if (!confirm(`${who} organized ${name}, so only they can move it.\n\nPropose ${when} to them as a new time${once}? ` +
         'Your answer becomes Tentative, and the meeting stays where it is unless they accept.')) return renderCalendar();
-      await api(`/calendar/events/${e.id}/update`, { method: 'POST', body: {
+      await api(`/calendar/events/${e.baseId || e.id}/update`, { method: 'POST', body: {
         graphId: e.graphId, changes: {}, respond: { action: 'tentativelyAccept', send: true, propose: { start, end } } } });
       toast(`Proposed ${when} for ${name} to ${e.organizer || 'the organizer'}`, 'ok');
       return await loadCalendar();
@@ -4883,7 +4918,7 @@ async function moveEvent(e, date, startMins) {
     if (graph && e.attendeeCount && !confirm(`Move ${name}${once} to ${when}? Microsoft sends ${plural(e.attendeeCount, 'attendee')} an update.`)) {
       return renderCalendar();
     }
-    const r = await api(`/calendar/events/${e.id}/update`, { method: 'POST', body: {
+    const r = await api(`/calendar/events/${e.baseId || e.id}/update`, { method: 'POST', body: {
       graphId: e.graphId || '', changes: { allDay: false, start, end, timeZone: calTz }, copies: e.copies || [],
       now: { subject: e.subject, allDay: false, start, date } } });
     toast(`Moved ${name} to ${when}` +
@@ -4909,8 +4944,9 @@ async function removeEvent(e) {
   }
   const names = ds.map((r) => dsNum(r.Name) || r.Id).join(', ');
   const also = ds.length ? `\n\nThis also deletes its ${ds.length > 1 ? `${ds.length} ${dsMeta.labelPlural}` : dsMeta.label} in Salesforce (${names}).` : '';
-  if (!confirm(what + also)) return;
-  const r = await api(`/calendar/events/${e.id}/remove`, { method: 'POST', body: { graphId: e.graphId || '', dealSupportIds: ds.map((x) => x.Id) } });
+  const span = e.part ? `\n\nIt's on ${e.part.of} days: this removes all of them.` : '';
+  if (!confirm(what + span + also)) return;
+  const r = await api(`/calendar/events/${e.baseId || e.id}/remove`, { method: 'POST', body: { graphId: e.graphId || '', dealSupportIds: ds.map((x) => x.Id) } });
   if (r.failed?.length) toast(`Removed ${name}, but ${plural(r.failed.length, dsMeta.label, dsMeta.labelPlural)} couldn't be deleted: ${r.failed[0].error}`, 'err');
   else toast(`Removed ${name}${r.deleted ? ` and ${plural(r.deleted, dsMeta.label, dsMeta.labelPlural)}` : ''}`, 'ok');
   if (cal.sel === e.id) cal.sel = null;
@@ -5026,7 +5062,7 @@ function recipientPicker(list, { label, disabled = false } = {}) {
 
 async function editEventDialog(e) {
   let d;
-  try { d = await api(`/calendar/events/${e.id}/details`, { method: 'POST', body: { graphId: e.graphId || '' } }); }
+  try { d = await api(`/calendar/events/${e.baseId || e.id}/details`, { method: 'POST', body: { graphId: e.graphId || '' } }); }
   catch (err) { return toast(err.message, 'err'); }
   if (d.kind === 'graph' && !cal.sources?.graph?.canWrite) {
     return toast('To change Microsoft 365 meetings, sign out of it and sign in again, accepting updates to your calendar.', 'err');
@@ -5151,7 +5187,7 @@ function eventForm(e, d, { close, create = null }) {
     const sec = el('section', {},
       el('h3', {}, create ? 'New calendar event' : `Edit ${graph ? 'meeting' : 'event'}`, el('span', { class: 'spacer' }),
         d.webLink ? el('a', { href: d.webLink, target: '_blank', rel: 'noopener', style: 'font-size:13px;font-weight:normal' }, 'Open in Outlook ↗') : null,
-        !graph && e.id ? el('a', { href: `${me.instanceUrl}/${e.id}`, target: '_blank', rel: 'noopener', style: 'font-size:13px;font-weight:normal' }, 'Open in Salesforce ↗') : null),
+        !graph && e.id ? el('a', { href: `${me.instanceUrl}/${e.baseId || e.id}`, target: '_blank', rel: 'noopener', style: 'font-size:13px;font-weight:normal' }, 'Open in Salesforce ↗') : null),
       el('div', { class: 'sub', style: 'margin:-4px 0 12px' }, [
         calName,
         d.allDay ? null : `Times in ${tzLabel()}`,
@@ -5237,11 +5273,11 @@ function eventForm(e, d, { close, create = null }) {
           if (r.id) { cal.sel = r.id; cal.editing = null; }
           return await loadCalendar();
         }
-        const r = await api(`/calendar/events/${e.id}/update`, { method: 'POST', body: {
-          graphId: e.graphId || '', changes: c, respond, copies: e.copies || [],
+        const r = await api(`/calendar/events/${e.baseId || e.id}/update`, { method: 'POST', body: {
+          graphId: e.graphId || '', changes: c, respond, copies: e.part?.n > 1 ? [] : e.copies || [],
           now: { subject: c.subject ?? d.subject, allDay: final.allDay, start: final.allDay ? null : final.start, date: sd.value } } });
         close();
-        const moved = e.supports?.length && (final.allDay ? sd.value : dateOf(final.start)) !== e.date;
+        const moved = e.supports?.length && (final.allDay ? sd.value : dateOf(final.start)) !== (e.part ? e.part.first : e.date);
         toast(`Saved "${c.subject ?? (e.title || e.subject)}"` +
           (respond?.action === 'decline' && !cal.showDeclined ? '. Declined meetings are hidden unless Show declined is ticked' : '') +
           (moved ? `. Its ${dsMeta.label} keeps its own date: edit it if that should change too` : ''), 'ok');
@@ -5284,11 +5320,13 @@ CAL_NARROW.addEventListener('change', () => { if (cal.data && document.getElemen
 // colleagues do, it goes to internal time and customer-facing time is 0 (Salesforce needs a value).
 function eventPrefill(e) {
   const p = cal.data.prefill, v = {};
+  // A day of an event over several days counts as that day, with no time from the event's whole length.
+  const whole = e.allDay || !!e.part;
   if (p.dateField) {
-    v[p.dateField.name] = p.dateField.type === 'datetime' && !e.allDay
+    v[p.dateField.name] = p.dateField.type === 'datetime' && !whole
       ? `${localDay(evTime(e.start))}T${hhmm24(evTime(e.start))}` : e.date;
   }
-  const mins = e.minutes ?? (e.allDay ? null : (evTime(e.end) - evTime(e.start)) / 60000);
+  const mins = whole ? null : e.minutes ?? (evTime(e.end) - evTime(e.start)) / 60000;
   const setTime = (f, m) => {
     const hours = Math.round(m / 60 * 100) / 100;
     if (f.unit === 'minutes') v[f.name] = Math.round(m);
@@ -5300,7 +5338,7 @@ function eventPrefill(e) {
   };
   const internal = e.audience === 'internal' && p.internalField && p.hoursField;
   if (internal) setTime(p.hoursField, 0);
-  if (mins != null && !e.allDay) {
+  if (mins != null) {
     if (internal) setTime(p.internalField, mins);
     else if (p.hoursField) setTime(p.hoursField, mins);
   }
@@ -5346,7 +5384,8 @@ function renderEventPanel() {
     el('p', { class: 'sub', style: 'margin:0' }, `Select an event on the calendar to create a ${dsMeta.label} from it, ` +
       `or click ✎ on one of your ${dsMeta.labelPlural} below to edit it.`)) : '');
   const st = evStatus(e);
-  const when = e.allDay ? `${localDate(e.date).toLocaleDateString()} (all day)`
+  const when = e.part ? `${localDate(e.date).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} (day ${e.part.n} of ${e.part.of})`
+    : e.allDay ? `${localDate(e.date).toLocaleDateString()} (all day)`
     : `${evTime(e.start).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', timeZone: calTz })}, ${hhmm(evTime(e.start))} – ${hhmm(evTime(e.end))}`;
   const sfLink = (id, text) => el('a', { href: `${me.instanceUrl}/${id}`, target: '_blank', rel: 'noopener' }, text);
   // The event itself, shown whether or not it has its Deal Support: rows and actions are added to it.
@@ -5368,13 +5407,14 @@ function renderEventPanel() {
     ),
     // Meeting invitations (Teams, Zoom...) are never shown, only what was written about the meeting.
     meetingNotes(e.description) ? el('div', { class: 'desc' }, meetingNotes(e.description)) : el('div', { class: 'sub' }, 'No notes on this event.'),
-    el('div', { class: 'panel-actions', style: 'margin-top:12px' }, actions, e.sfEvent === false ? null : sfLink(e.id, 'Open event in Salesforce ↗')),
+    el('div', { class: 'panel-actions', style: 'margin-top:12px' }, actions, e.sfEvent === false ? null : sfLink(e.baseId || e.id, 'Open event in Salesforce ↗')),
   );
   const skip = el('button', { onclick: async () => {
     try {
       await api(`/calendar/events/${e.id}/skip`, { method: 'POST', body: { skip: !e.skipped, copies: e.copies || [] } });
       e.skipped = !e.skipped;
       renderCalendar();
+      markOutlook(true);
     } catch (err) { toast(err.message, 'err'); }
   } }, e.skipped ? 'Needs a Deal Support after all' : 'No Deal Support needed');
   // The Deal Support being edited, if it is one of this event's.

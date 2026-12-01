@@ -80,9 +80,9 @@ async function refreshAccess(req) {
   if (r.instanceUrl) req.session.sf.instance_url = r.instanceUrl;
 }
 
-// Microsoft 365, with SailPoint's SF Desk app registration (as the desktop's .env.example).
+// Microsoft 365, with SailPoint's SF Desk app registration (built into graphCalendar.js, as on the desktop).
 const graphCal = graphCalendar({
-  clientId: '7fa312ab-5012-408c-9ab8-f6ca82489fbb', tenant: '9c848b2a-49ba-4c39-9749-118d06717a84', markEnabled: true,
+  markEnabled: true,
   fetch: nativeFetch,
   sleep: (ms) => new Promise((resolve) => native.sleep(ms, resolve)),
   load: () => { const json = native.graphLoad(); return json ? JSON.parse(json) : null; },

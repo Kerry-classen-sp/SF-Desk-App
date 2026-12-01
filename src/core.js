@@ -2544,6 +2544,7 @@ async function salesforceEvents(req, { from, to, d0, d1, tz }) {
       id: e.Id, copies: copies.filter((c) => c !== e).map((c) => c.Id), sfEvent: true,
       subject: e.Subject || '(no subject)', title: cleanSubject(e.Subject) || '(no subject)', start: e.StartDateTime, end: e.EndDateTime,
       allDay: !!e.IsAllDayEvent, date: eventDate(e, tz), minutes: e.DurationInMinutes ?? null, location: e.Location || '',
+      lastDate: e.IsAllDayEvent && e.DurationInMinutes > 1440 ? addDaysIso(e.ActivityDate, Math.round(e.DurationInMinutes / 1440) - 1) : null,
       description: e.Description || '', who: e.Who?.Name || '', showAs: e.ShowAs || '',
       what: e.WhatId ? { id: e.WhatId, name: e.What?.Name || '', type: whatType(e) } : null,
       oppId: isOpp(e) ? e.WhatId : null,
@@ -2574,6 +2575,9 @@ async function salesforceEvents(req, { from, to, d0, d1, tz }) {
   return list;
 }
 
+// Microsoft 365's Show as, in Salesforce's words, so both calendars' events say it the same way.
+const GRAPH_SHOW_AS = { free: 'Free', tentative: 'Tentative', busy: 'Busy', oof: 'OutOfOffice', workingElsewhere: 'WorkingElsewhere' };
+
 // Events from a Microsoft 365 calendar. Attendee domains other than my own help find the account.
 async function graphEvents(req, calendarId, { from, to }) {
   const myDomain = String(req.session.sf.user.username || '').split('@')[1]?.toLowerCase();
@@ -2583,12 +2587,14 @@ async function graphEvents(req, calendarId, { from, to }) {
     return {
       id: e.id, copies: [], sfEvent: false,
       subject: e.title || '(no subject)', title: cleanSubject(e.title) || '(no subject)', start: e.start, end: e.end,
-      allDay: !!e.allDay, date: e.date, minutes: null, location: e.location || '',
-      description: e.notes || '', who: others.map((a) => a.name || a.email).join(', '), showAs: e.free ? 'Free' : '',
+      allDay: !!e.allDay, date: e.date, lastDate: e.lastDate || null, minutes: null, location: e.location || '',
+      description: e.notes || '', who: others.map((a) => a.name || a.email).join(', '), showAs: GRAPH_SHOW_AS[e.showAs] ?? (e.free ? 'Free' : ''),
       what: null, oppId: null, accountIds: [], calendar: e.calendar,
       domains: customerDomains(others.map((a) => a.email), myDomain),
       audience: audienceOf((e.attendees || []).filter((a) => !a.me).map((a) => a.email), myDomain),
       graphId: e.graphId, isOrganizer: e.isOrganizer, recurring: e.recurring, declined: !!e.declined,
+      noDs: (e.categories || []).some((c) => String(c).toLowerCase() === NO_DS_CATEGORY.toLowerCase()),
+      dsLinks: e.dsLinks || [],
       attendeeCount: (e.attendees || []).filter((a) => !a.me).length,
       // For the event panel: who organized it and who's invited, and its Teams link.
       organizer: e.organizer || '', joinUrl: e.joinUrl || '',
@@ -2610,7 +2616,29 @@ const simpleSubject = (s) => cleanSubject(s).toLowerCase().replace(/[^a-z0-9&]+/
 // add-in and Calendar agree whichever calendar they read.
 function meetingKey(e) {
   const when = e.allDay ? `d:${e.date}` : `t:${Number.isNaN(Date.parse(e.start)) ? e.start : new Date(Date.parse(e.start)).toISOString()}`;
-  return 'mt_' + sha1Hex(`${when}|${simpleSubject(e.subject)}`).slice(0, 24);
+  // A later day of an event over several days (see splitDays) is a meeting of its own, with a Deal Support of its own.
+  return 'mt_' + sha1Hex(`${when}|${simpleSubject(e.subject)}${e.part?.n > 1 ? `|day:${e.date}` : ''}`).slice(0, 24);
+}
+
+// An event over several days becomes one event per day in the range (d0 to d1), as each day needs a Deal Support of
+// its own. The first day keeps the event's Id and copies, so Deal Supports and marks made before stay with it; each
+// later day gets an Id (a key, "mt_") and copies of its own. baseId is the event's own Id, for opening and changing
+// it; part says which day it is ({ n, of, first: the event's first date }). dayOf(iso): the calendar date of a time.
+function splitDays(events, { d0, d1 }, dayOf) {
+  const out = [];
+  for (const e of events) {
+    const last = e.allDay ? e.lastDate : e.end && dayOf(new Date(Date.parse(String(e.end).replace(/\+0000$/, 'Z')) - 1).toISOString());
+    if (!last || !e.date || last <= e.date) { out.push(e); continue; }
+    const days = [];
+    for (let d = e.date; d <= last && days.length < 62; d = addDaysIso(d, 1)) days.push(d);
+    days.forEach((d, i) => {
+      if (d < d0 || d > d1) return;
+      const part = { n: i + 1, of: days.length, first: e.date };
+      out.push(i === 0 ? { ...e, baseId: e.id, part }
+        : { ...e, id: 'mt_' + sha1Hex(`${e.id}|day:${d}`).slice(0, 24), baseId: e.id, copies: [], date: d, part, sfEventId: undefined });
+    });
+  }
+  return out;
 }
 function addMeetingKeys(events) {
   for (const e of events) e.copies = [...new Set([...e.copies, meetingKey(e)])];
@@ -2692,6 +2720,8 @@ api.post('/graph/mark', wrap(async (req, res) => {
     start: String(e?.start || '').replace(/\+0000$/, 'Z'), allDay: !!e?.allDay,
     date: /^\d{4}-\d{2}-\d{2}$/.test(e?.date) ? e.date : '', subject: String(e?.subject || '').slice(0, 500),
     tag: ['ds', 'none', 'clear', 'unlinked'].includes(e?.tag) ? e.tag : 'ds',
+    links: Array.isArray(e?.links) ? e.links.slice(0, 62).filter((l) => /^\d{4}-\d{2}-\d{2}$/.test(l?.date) && /^[A-Za-z0-9]{15,18}$/.test(l?.id))
+      .map((l) => ({ date: l.date, id: l.id })) : undefined,
   }));
   res.json(events.length ? await graphCal.markCategory(from, to, events, tags) : { marked: 0, already: 0, notFound: 0, failed: 0 });
 }));
@@ -2712,14 +2742,17 @@ api.get('/calendar', wrap(async (req, res) => {
   res.json(await withCacheFallback(req, res, async () => {
     const ds = await dealSupportMeta(req);
     const cm = await calendarMeta(req);
-    const events = source === 'salesforce' ? await salesforceEvents(req, range) : await graphEvents(req, source, range);
+    let events = source === 'salesforce' ? await salesforceEvents(req, range) : await graphEvents(req, source, range);
+    const note = events.note;
     // The day a timed event is on, in the calendar's time zone (tzName) rather than this computer's.
     const dayIn = zonedDay(req.query.tzName);
     if (dayIn) for (const e of events) if (!e.allDay && e.start) e.date = dayIn(e.start);
     if (source !== 'salesforce') await borrowSalesforceLinks(req, events, range);
+    events = splitDays(events, range, dayIn || ((iso) => new Date(Date.parse(iso) - range.tz * 60_000).toISOString().slice(0, 10)));
     addMeetingKeys(events);
 
     const marks = store.eventMarks(orgOf(req), events.flatMap((e) => [e.id, ...e.copies]));
+    if (source !== 'salesforce') syncDsLinks(req, events, marks);
     const linkedIds = [...new Set(Object.values(marks).map((m) => m.dsId).filter(Boolean))];
     const [linked, mine] = await Promise.all([dealSupportsById(req, ds, linkedIds), myDealSupportsBetween(req, ds, cm, range.d0, range.d1)]);
     const linkedById = new Map(linked.map((r) => [r.Id, r]));
@@ -2737,6 +2770,7 @@ api.get('/calendar', wrap(async (req, res) => {
       if (old.some((m) => m.skipped)) store.skipEvent(orgOf(req), key, true);
       marks[key] = { dsId: dsId || null, skipped: old.some((m) => m.skipped) };
     }
+    if (source !== 'salesforce') syncNoDsTags(req, events, marks);
     const covers = coverEvents(req, events, marks, linkedById, mine);
     const out = events.map((e, i) => {
       const { oppId, ...shown } = e;
@@ -2748,7 +2782,7 @@ api.get('/calendar', wrap(async (req, res) => {
     const week = mine.map((r) => ({ Id: r.Id, Name: r.Name, date: r.date, activity: r.activity, hours: r.hours,
       oppName: r.oppName, accountName: r.accountNames[0] || '', events: out.filter((e) => e.supports.some((x) => x.Id === r.Id)).map((e) => e.id) }))
       .sort((a, b) => a.date.localeCompare(b.date) || String(a.Name).localeCompare(String(b.Name)));
-    const data = { source, events: out, note: events.note || null, prefill: cm, week, weekHours: hoursF ? { label: hoursF.label, unit: hoursF.unit } : null,
+    const data = { source, events: out, note: note || null, prefill: cm, week, weekHours: hoursF ? { label: hoursF.label, unit: hoursF.unit } : null,
       activityLabel: activityField(ds)?.label || null, dealSupport: { object: ds.object, label: ds.label, labelPlural: ds.labelPlural } };
     store.saveSetting(orgOf(req), kind, data);
     return data;
@@ -2757,6 +2791,55 @@ api.get('/calendar', wrap(async (req, res) => {
     return saved && { data: saved };
   }));
 }));
+
+// The Deal Supports created from a meeting on another device, from the meeting in Outlook (dsLinks, which
+// markOutlook keeps there; a day of a meeting over several days takes the ones for its date). An event linked here
+// already keeps its link. Updates `marks` to match.
+function syncDsLinks(req, events, marks) {
+  const org = orgOf(req);
+  for (const e of events) {
+    const links = (e.dsLinks || []).filter((l) => !e.part || l.date === e.date);
+    const ids = [e.id, ...e.copies];
+    if (!links.length || ids.some((x) => marks[x]?.dsId)) continue;
+    const dsId = links[0].id;
+    for (const x of [e.id, ...e.copies.filter((c) => c.startsWith('mt_'))]) {
+      store.linkEvent(org, x, dsId);
+      marks[x] = { dsId, skipped: false };
+    }
+  }
+}
+
+// "No Deal Support needed" from Outlook, where every device (and Outlook itself) sees it: the "No DS Required"
+// category (noDs) that markOutlook puts on Microsoft 365 meetings. When a meeting's category changed since this
+// device last saw it (outlook_tags), another device changed it, and the local marks follow. When it didn't, any
+// difference is this device's own mark, which the page sends to Outlook after loading. The days of an event over
+// several days (see splitDays) share their meeting's category. Updates `marks` to match.
+function syncNoDsTags(req, events, marks) {
+  const org = orgOf(req);
+  const meetings = new Map();
+  for (const e of events) {
+    if (typeof e.noDs !== 'boolean') continue;
+    const id = e.baseId || e.id;
+    if (!meetings.has(id)) meetings.set(id, []);
+    meetings.get(id).push(e);
+  }
+  const seen = store.outlookTags(org, [...meetings.keys()]);
+  for (const [id, days] of meetings) {
+    const now = days[0].noDs, was = seen[id];
+    if (was === now) continue;
+    store.saveOutlookTag(org, id, now);
+    // First seen with no category: the local mark stands (made before, or here), to be sent.
+    if (was === undefined && !now) continue;
+    const local = days.every((e) => [e.id, ...e.copies].some((x) => marks[x]?.skipped));
+    if (local === now) continue;
+    for (const e of days) {
+      for (const x of [e.id, ...e.copies]) {
+        store.skipEvent(org, x, now);
+        marks[x] = { dsId: marks[x]?.dsId || null, skipped: now };
+      }
+    }
+  }
+}
 
 // The Deal Supports covering each event. A Deal Support covers one meeting only: the one it was created
 // from (or a copy of it), else the meeting that matches it best among mine on the same date: same opportunity,
@@ -2871,7 +2954,7 @@ api.post('/calendar/events/:id/deal-support', wrap(async (req, res) => {
   const evId = eventId(req.params.id);
   const oppId = sfId(req.body?.opportunityId);
   const me = sfId(req.session.sf.user.id);
-  if (!/^(mac|ios|win|gr|ol)_/.test(evId)) {
+  if (!/^(mac|ios|win|gr|ol|mt)_/.test(evId)) {
     const [ev] = await query(req, `SELECT Id FROM Event WHERE Id = '${evId}' AND OwnerId = '${me}'`);
     if (!ev) throw new HttpError(404, 'That event is not on your calendar.');
   }
